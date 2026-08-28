@@ -1,1 +1,317 @@
 
+"""
+ground_visualizer.py  —  Runs on your Ubuntu laptop
+─────────────────────────────────────────────────────
+Receives UDP packets from pi_capture.py running on the drone's Pi,
+then renders a live through-wall presence heatmap using matplotlib.
+ 
+INSTALL (laptop)
+  pip3 install matplotlib numpy scipy --break-system-packages
+ 
+RUN
+  python3 ground_visualizer.py --port 9999
+ 
+The heatmap maps CSI variance per subcarrier across a simulated
+floor-plan cross-section.  High variance (warm colours) = likely
+human presence at that spatial location.
+"""
+ 
+import argparse
+import json
+import socket
+import threading
+import time
+from collections import deque
+ 
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+from matplotlib.colors import LinearSegmentedColormap
+from scipy.ndimage import gaussian_filter
+ 
+# ─────────────────────────────────────────
+#  CONFIG
+# ─────────────────────────────────────────
+NUM_SUBCARRIERS = 52
+HISTORY_LEN     = 120   # samples in the activity timeline (~24 s at 5 Hz)
+GRID_W, GRID_H  = 52, 36  # heatmap grid resolution
+ 
+# ─────────────────────────────────────────
+#  CUSTOM COLORMAP  (navy → purple → red → orange → pale yellow)
+# ─────────────────────────────────────────
+_HEAT_NODES = [
+    (0.00, "#05081A"),
+    (0.25, "#420050"),
+    (0.50, "#8B0057"),
+    (0.72, "#D72600"),
+    (0.88, "#FF8C00"),
+    (1.00, "#FFFCAA"),
+]
+heat_cmap = LinearSegmentedColormap.from_list(
+    "wifi_heat", [(v, c) for v, c in _HEAT_NODES]
+)
+ 
+ 
+# ─────────────────────────────────────────
+#  DATA RECEIVER  (runs in background thread)
+# ─────────────────────────────────────────
+class Receiver:
+    def __init__(self, port: int):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("0.0.0.0", port))
+        self.sock.settimeout(0.2)
+ 
+        self.variance    = np.zeros(NUM_SUBCARRIERS)
+        self.activity_ts = deque([0.0] * HISTORY_LEN, maxlen=HISTORY_LEN)
+        self.packets_rx  = 0
+        self._lock       = threading.Lock()
+        self._running    = True
+ 
+        t = threading.Thread(target=self._loop, daemon=True)
+        t.start()
+        print(f"[+] Listening on UDP :{port}")
+ 
+    def _loop(self):
+        while self._running:
+            try:
+                data, _ = self.sock.recvfrom(65535)
+                msg = json.loads(data.decode())
+                with self._lock:
+                    self.variance = np.array(msg.get("variance", [0]*NUM_SUBCARRIERS),
+                                             dtype=np.float32)
+                    self.activity_ts.append(float(msg.get("activity", 0)))
+                    self.packets_rx += 1
+            except socket.timeout:
+                pass
+            except Exception as e:
+                print(f"[!] {e}")
+ 
+    def snapshot(self):
+        with self._lock:
+            return self.variance.copy(), list(self.activity_ts), self.packets_rx
+ 
+    def stop(self):
+        self._running = False
+        self.sock.close()
+ 
+ 
+# ─────────────────────────────────────────
+#  SPATIAL MODEL
+#  Each subcarrier's variance is mapped to a column in the grid.
+#  Rows represent depth (penetration through walls).
+#  Human presence = high-variance blob in the column.
+# ─────────────────────────────────────────
+def variance_to_heatmap(variance: np.ndarray) -> np.ndarray:
+    grid = np.zeros((GRID_H, GRID_W), dtype=np.float32)
+ 
+    # Each subcarrier → column; variance propagates across depth with decay
+    for col, v in enumerate(variance[:GRID_W]):
+        for row in range(GRID_H):
+            depth_decay = np.exp(-row / (GRID_H * 0.6))
+            grid[GRID_H - 1 - row, col] = v * depth_decay
+ 
+    # Spatial smoothing for visual quality
+    grid = gaussian_filter(grid, sigma=1.8)
+ 
+    # Normalise
+    mx = grid.max()
+    if mx > 0:
+        grid /= mx
+ 
+    return grid
+ 
+ 
+# ─────────────────────────────────────────
+#  MATPLOTLIB FIGURE
+# ─────────────────────────────────────────
+def build_figure():
+    BG, PANEL = "#060C1A", "#0A1525"
+    plt.rcParams.update({
+        "figure.facecolor": BG,
+        "axes.facecolor":   PANEL,
+        "axes.edgecolor":   "#0F1E30",
+        "axes.labelcolor":  "#4A6A84",
+        "xtick.color":      "#3D5C74",
+        "ytick.color":      "#3D5C74",
+        "text.color":       "#B8D4E8",
+        "font.family":      "monospace",
+    })
+ 
+    fig = plt.figure(figsize=(14, 7))
+    fig.suptitle(
+        "PASSIVE WiFi RF SENSING — LIVE THROUGH-WALL VIEW",
+        color="#00D4FF", fontsize=12, fontweight="bold", fontfamily="monospace",
+        y=0.97,
+    )
+ 
+    gs = fig.add_gridspec(
+        2, 3,
+        width_ratios=[2.2, 1, 1],
+        hspace=0.4, wspace=0.32,
+        left=0.05, right=0.97, top=0.92, bottom=0.09,
+    )
+ 
+    ax_map  = fig.add_subplot(gs[:, 0])   # main heatmap
+    ax_csi  = fig.add_subplot(gs[0, 1])   # subcarrier bar chart
+    ax_time = fig.add_subplot(gs[1, 1])   # activity timeline
+    ax_info = fig.add_subplot(gs[:, 2])   # text info panel
+ 
+    return fig, ax_map, ax_csi, ax_time, ax_info
+ 
+ 
+def main():
+    ap = argparse.ArgumentParser(description="Ground station real-time visualizer")
+    ap.add_argument("--port", type=int, default=9999)
+    ap.add_argument("--demo", action="store_true",
+                    help="Run with simulated data (no Pi needed — for testing)")
+    args = ap.parse_args()
+ 
+    # ── receiver ──
+    rx = None
+    if not args.demo:
+        rx = Receiver(args.port)
+    else:
+        print("[*] DEMO MODE — generating synthetic CSI data")
+ 
+    # ── figure ──
+    fig, ax_map, ax_csi, ax_time, ax_info = build_figure()
+ 
+    # Heatmap
+    hm_data = np.zeros((GRID_H, GRID_W))
+    im = ax_map.imshow(
+        hm_data, cmap=heat_cmap, vmin=0, vmax=1,
+        aspect="auto", interpolation="bilinear",
+        extent=[0, GRID_W, 0, GRID_H],
+    )
+    ax_map.set_title("Signal Disturbance Map (through wall →)",
+                     color="#00D4FF", fontsize=9, pad=6)
+    ax_map.set_xlabel("Horizontal Position (subcarrier index)", fontsize=8)
+    ax_map.set_ylabel("Depth into building →", fontsize=8)
+ 
+    # Building outline
+    import matplotlib.patches as mpatches
+    rect = mpatches.Rectangle((3, 3), GRID_W-6, GRID_H-6,
+                               fill=False, edgecolor="#00D4FF",
+                               linewidth=1.2, linestyle="--", alpha=0.4)
+    ax_map.add_patch(rect)
+    ax_map.text(3.5, GRID_H-3.5, "BUILDING PERIMETER",
+                color="#00D4FF", fontsize=7, alpha=0.6)
+ 
+    cbar = fig.colorbar(im, ax=ax_map, fraction=0.03, pad=0.02)
+    cbar.ax.tick_params(colors="#3D5C74", labelsize=7)
+    cbar.set_label("Disturbance Level", color="#3D5C74", fontsize=8)
+ 
+    # CSI subcarrier bars
+    x_sub  = np.arange(NUM_SUBCARRIERS)
+    bars   = ax_csi.bar(x_sub, np.zeros(NUM_SUBCARRIERS),
+                        color="#00D4FF", alpha=0.75, width=0.9)
+    ax_csi.set_ylim(0, 1)
+    ax_csi.set_xlim(-1, NUM_SUBCARRIERS)
+    ax_csi.set_title("CSI Variance / Subcarrier", color="#B8D4E8", fontsize=8, pad=4)
+    ax_csi.set_xlabel("Subcarrier", fontsize=7)
+    ax_csi.set_ylabel("Variance", fontsize=7)
+ 
+    # Activity timeline
+    line_t, = ax_time.plot(np.zeros(HISTORY_LEN), color="#00FF88", linewidth=1.3)
+    ax_time.set_ylim(0, 1)
+    ax_time.set_title("Activity Score (rolling window)", color="#B8D4E8", fontsize=8, pad=4)
+    ax_time.set_xlabel("Samples →", fontsize=7)
+    ax_time.axhline(0.3, color="#F0A500", linewidth=0.8, linestyle="--", alpha=0.5)
+    ax_time.text(2, 0.32, "PRESENCE THRESHOLD", color="#F0A500", fontsize=6)
+ 
+    # Info panel
+    ax_info.axis("off")
+    info_text = ax_info.text(
+        0.05, 0.95, "", transform=ax_info.transAxes,
+        va="top", ha="left", fontsize=9, fontfamily="monospace",
+        color="#B8D4E8", linespacing=1.9,
+    )
+ 
+    # ── synthetic data state (demo mode) ──
+    demo_people = [
+        {"x": 0.25, "y": 0.4, "vx": 0.003, "vy": 0.002},
+        {"x": 0.72, "y": 0.6, "vx":-0.002, "vy": 0.003},
+    ]
+ 
+    frame_n = [0]
+    start_t = [time.time()]
+ 
+    def make_demo_variance() -> np.ndarray:
+        t = time.time()
+        var = np.zeros(NUM_SUBCARRIERS)
+        for p in demo_people:
+            p["x"] += p["vx"] + np.random.randn()*0.0005
+            p["y"] += p["vy"] + np.random.randn()*0.0005
+            if not 0.05 < p["x"] < 0.95: p["vx"] *= -1
+            if not 0.05 < p["y"] < 0.95: p["vy"] *= -1
+            center = int(p["x"] * NUM_SUBCARRIERS)
+            for i in range(NUM_SUBCARRIERS):
+                freq = np.sin(i*0.28 + p["x"]*6)*0.5+0.5
+                dist = abs(i - center)
+                var[i] += freq * np.exp(-dist**2/60) * (0.9 + 0.1*np.sin(t*2.1+i*0.3))
+        var += np.random.rand(NUM_SUBCARRIERS) * 0.04
+        return np.clip(var / (var.max()+1e-9), 0, 1).astype(np.float32)
+ 
+    def update(_):
+        frame_n[0] += 1
+ 
+        if args.demo:
+            variance = make_demo_variance()
+            activity_ts = list(np.random.rand(HISTORY_LEN) * 0.6)  # placeholder
+            pkts = frame_n[0]
+        else:
+            variance, activity_ts, pkts = rx.snapshot()
+ 
+        # Update heatmap
+        grid = variance_to_heatmap(variance)
+        im.set_data(grid)
+ 
+        # Update CSI bars
+        for bar, v in zip(bars, variance):
+            bar.set_height(float(v))
+            r, g, b, _ = heat_cmap(float(v))
+            bar.set_facecolor((r, g, b))
+ 
+        # Update timeline
+        line_t.set_ydata(activity_ts)
+ 
+        # Activity scalar
+        activity = float(np.mean(list(activity_ts)[-20:]))
+        detected = "YES" if activity > 0.3 else "no"
+        det_color = "#FF3355" if activity > 0.3 else "#3D5C74"
+ 
+        elapsed = time.time() - start_t[0]
+        info_lines = (
+            f"  PACKETS RX\n"
+            f"  {pkts}\n\n"
+            f"  ELAPSED\n"
+            f"  {elapsed:.0f} s\n\n"
+            f"  ACTIVITY\n"
+            f"  {activity:.4f}\n\n"
+            f"  PRESENCE\n"
+            f"  {detected}\n\n"
+            f"  SUBCARRIERS\n"
+            f"  {NUM_SUBCARRIERS}\n\n"
+            f"  GRID\n"
+            f"  {GRID_W}×{GRID_H}\n\n"
+            f"  MODE\n"
+            f"  {'DEMO' if args.demo else 'LIVE'}"
+        )
+        info_text.set_text(info_lines)
+ 
+        return [im, line_t] + list(bars)
+ 
+    ani = animation.FuncAnimation(
+        fig, update, interval=150, blit=False, cache_frame_data=False
+    )
+ 
+    try:
+        plt.show()
+    finally:
+        if rx:
+            rx.stop()
+ 
+ 
+if __name__ == "__main__":
+    main()
+ 
