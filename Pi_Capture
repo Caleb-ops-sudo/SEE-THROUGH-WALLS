@@ -1,1 +1,184 @@
 
+"""
+pi_capture.py  —  Runs on Raspberry Pi 3B+ or Pi 4 with Nexmon CSI
+────────────────────────────────────────────────────────────────────
+HARDWARE REQUIRED
+  • Raspberry Pi 3B+ (BCM43438) or Pi 4 (BCM43455)
+  • Nexmon CSI patch installed (see SETUP below)
+ 
+SETUP (one-time, on the Pi)
+  1. Flash Raspberry Pi OS Lite (64-bit for Pi 4)
+  2. Clone and install Nexmon CSI:
+       git clone https://github.com/seemoo-lab/nexmon_csi
+       cd nexmon_csi && make install
+  3. Enable CSI:
+       sudo nexutil -Iwlan0 -s500 -b -l34 -vX          # enable
+       sudo iw dev wlan0 interface add mon0 type monitor # monitor iface
+       sudo ip link set mon0 up
+  4. pip3 install scapy numpy
+  5. python3 pi_capture.py --ground 192.168.1.XXX
+ 
+HOW IT WORKS
+  Nexmon patches the Pi's WiFi firmware to expose Channel State Information.
+  This script sniffs the custom nexmon_csi frame format from the mon0 interface
+  and streams processed variance metrics to your laptop over UDP.
+"""
+ 
+import argparse
+import json
+import socket
+import struct
+import sys
+import time
+from collections import deque
+ 
+import numpy as np
+ 
+try:
+    from scapy.all import AsyncSniffer, Dot11, RadioTap, raw
+except ImportError:
+    sys.exit("Install scapy:  pip3 install scapy")
+ 
+# ─────────────────────────────────────────
+#  CONFIG
+# ─────────────────────────────────────────
+MONITOR_IFACE  = "mon0"      # Nexmon monitor interface
+GROUND_PORT    = 9999        # UDP port on your laptop
+NUM_SUBCARRIERS = 52         # 20 MHz channel → 52 data subcarriers
+BUFFER_SAMPLES  = 60         # rolling window (~0.6s at 100 pps)
+SEND_EVERY_N    = 8          # emit to ground every N packets
+ 
+ 
+# ─────────────────────────────────────────
+#  NEXMON CSI FRAME PARSER
+#  Ref: seemoo-lab/nexmon_csi  /utils/makecsiparams.c
+# ─────────────────────────────────────────
+NEXMON_MAGIC = 0x11111111
+ 
+def parse_nexmon_frame(pkt) -> np.ndarray | None:
+    """
+    Extract complex CSI array from a raw Nexmon UDP frame.
+    Returns ndarray of shape (num_tones,) dtype=complex64, or None on error.
+    """
+    try:
+        data = bytes(pkt)
+        # Nexmon injects a UDP frame with a custom header
+        # Find the magic marker offset
+        for offset in range(0, min(32, len(data)-4)):
+            if struct.unpack_from("<I", data, offset)[0] == NEXMON_MAGIC:
+                break
+        else:
+            return None
+ 
+        # Header layout after magic (varies by FW version — adjust if needed)
+        # [4] magic | [2] RSSI | [1] fc | [6] src_mac | [2] seqno |
+        # [2] chanspec | [2] chip | [2] num_tones | CSI int16 pairs ...
+        hdr_size = offset + 4 + 2 + 1 + 6 + 2 + 2 + 2
+        num_tones_raw = struct.unpack_from("<H", data, hdr_size - 2)[0]
+        num_tones = num_tones_raw if 20 <= num_tones_raw <= 256 else NUM_SUBCARRIERS
+ 
+        csi_bytes = len(data) - hdr_size
+        pairs = min(num_tones, csi_bytes // 4)
+        if pairs < 10:
+            return None
+ 
+        raw_vals = struct.unpack_from(f"<{pairs*2}h", data, hdr_size)
+        csi = np.array(raw_vals[0::2], dtype=np.float32) + \
+              1j * np.array(raw_vals[1::2], dtype=np.float32)
+ 
+        # Interpolate to standard NUM_SUBCARRIERS length
+        if len(csi) != NUM_SUBCARRIERS:
+            x_old = np.linspace(0, 1, len(csi))
+            x_new = np.linspace(0, 1, NUM_SUBCARRIERS)
+            csi = np.interp(x_new, x_old, np.abs(csi)).astype(complex)
+ 
+        return csi
+ 
+    except Exception:
+        return None
+ 
+ 
+# ─────────────────────────────────────────
+#  SIGNAL PROCESSING
+# ─────────────────────────────────────────
+def compute_metrics(buf: deque) -> dict:
+    """
+    From a rolling buffer of CSI snapshots compute presence metrics.
+ 
+    Key idea: human presence causes time-varying multipath → variance ↑
+    Static environment has near-zero variance across subcarriers.
+    """
+    if len(buf) < 10:
+        return {"variance": [0.0]*NUM_SUBCARRIERS, "activity": 0.0, "n": len(buf)}
+ 
+    # Stack amplitudes: shape (samples, subcarriers)
+    A = np.array([np.abs(c) for c in buf], dtype=np.float32)
+ 
+    # Remove static component (mean over time)
+    A -= A.mean(axis=0)
+ 
+    # Per-subcarrier variance (movement indicator)
+    var = np.var(A, axis=0)
+ 
+    # Normalise against recent max so the score is 0-1
+    vmax = var.max() + 1e-9
+    norm_var = (var / vmax).tolist()
+ 
+    # Scalar activity score
+    activity = float(np.mean(var) / (vmax + 1e-9))
+ 
+    return {"variance": norm_var, "activity": round(activity, 4), "n": len(buf)}
+ 
+ 
+# ─────────────────────────────────────────
+#  MAIN
+# ─────────────────────────────────────────
+def main():
+    ap = argparse.ArgumentParser(description="Nexmon CSI capture → ground station UDP")
+    ap.add_argument("--ground", required=True, help="Ground station IP address")
+    ap.add_argument("--gport",  type=int, default=GROUND_PORT)
+    ap.add_argument("--iface",  default=MONITOR_IFACE)
+    args = ap.parse_args()
+ 
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+ 
+    buf: deque[np.ndarray] = deque(maxlen=BUFFER_SAMPLES)
+    pkt_count = 0
+    t_start = time.time()
+ 
+    def on_packet(pkt):
+        nonlocal pkt_count
+        csi = parse_nexmon_frame(pkt)
+        if csi is None:
+            return
+        buf.append(csi)
+        pkt_count += 1
+        if pkt_count % SEND_EVERY_N == 0:
+            metrics = compute_metrics(buf)
+            payload = json.dumps(metrics).encode()
+            udp.sendto(payload, (args.ground, args.gport))
+            elapsed = time.time() - t_start
+            pps = pkt_count / max(elapsed, 1)
+            print(f"\r  pkts={pkt_count:6d}  pps={pps:5.0f}  activity={metrics['activity']:.4f}  buf={len(buf)}",
+                  end="", flush=True)
+ 
+    print(f"[+] Sniffing Nexmon CSI on {args.iface}")
+    print(f"[+] Streaming to {args.ground}:{args.gport}")
+    print("[+] Ctrl-C to stop\n")
+ 
+    sniffer = AsyncSniffer(iface=args.iface, prn=on_packet, store=False)
+    sniffer.start()
+ 
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        sniffer.stop()
+        print(f"\n[+] Captured {pkt_count} CSI frames. Done.")
+    finally:
+        udp.close()
+ 
+ 
+if __name__ == "__main__":
+    main()
+ 
